@@ -11,12 +11,15 @@ info() { printf '%s\n' "$*"; }
 die() { printf 'Gagal: %s\n' "$*" >&2; exit 1; }
 rand() { tr -dc 'A-Za-z0-9' < /dev/urandom | head -c "$1"; }
 
+TTY=""
+if ( : > /dev/tty ) 2>/dev/null; then TTY="/dev/tty"; fi
+
 ask() {
   local var="$1" prompt="$2" def="${3:-}" val=""
   if [ -n "${!var:-}" ]; then return 0; fi
-  if [ -r /dev/tty ]; then
-    printf '%s' "$prompt" > /dev/tty
-    IFS= read -r val < /dev/tty || val=""
+  if [ -n "$TTY" ]; then
+    printf '%s' "$prompt" > "$TTY"
+    IFS= read -r val < "$TTY" || val=""
   fi
   printf -v "$var" '%s' "${val:-$def}"
 }
@@ -24,10 +27,10 @@ ask() {
 ask_secret() {
   local var="$1" prompt="$2" val=""
   if [ -n "${!var:-}" ]; then return 0; fi
-  if [ -r /dev/tty ]; then
-    printf '%s' "$prompt" > /dev/tty
-    IFS= read -rs val < /dev/tty || val=""
-    printf '\n' > /dev/tty
+  if [ -n "$TTY" ]; then
+    printf '%s' "$prompt" > "$TTY"
+    IFS= read -rs val < "$TTY" || val=""
+    printf '\n' > "$TTY"
   fi
   printf -v "$var" '%s' "$val"
 }
