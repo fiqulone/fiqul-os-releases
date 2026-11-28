@@ -324,13 +324,106 @@ EOF
   fi
 }
 
+json_body() {
+  python3 -c 'import json,sys; print(json.dumps(dict(p.split("=",1) for p in sys.argv[1:])))' "$@"
+}
+
+cf_setup() {
+  local domain="$1"
+  INSTALL_CF_TOKEN="${INSTALL_CF_TOKEN:-}"
+  ask_secret INSTALL_CF_TOKEN "API token Cloudflare (izin: Tunnel Edit, Zone Read + DNS Edit, Access Apps and Policies Edit): "
+  [ -n "$INSTALL_CF_TOKEN" ] || die "mode cloudflare membutuhkan API token Cloudflare"
+  INSTALL_CF_EMAIL="${INSTALL_CF_EMAIL:-${INSTALL_EMAIL:-}}"
+  ask INSTALL_CF_EMAIL "Email admin untuk gerbang Cloudflare Access: " ""
+  [ -n "$INSTALL_CF_EMAIL" ] || die "mode cloudflare membutuhkan email admin untuk Access"
+  if ! command -v python3 >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y -qq python3 >/dev/null || die "python3 dibutuhkan untuk membaca jawaban API Cloudflare"
+  fi
+  local zones zone_id account_id
+  zones="$(curl -fsSL -H "Authorization: Bearer $INSTALL_CF_TOKEN" "https://api.cloudflare.com/client/v4/zones?per_page=50")" || die "token Cloudflare ditolak atau API Cloudflare tidak terjangkau"
+  read -r zone_id account_id <<< "$(printf '%s' "$zones" | DOM="$domain" python3 -c '
+import json,os,sys
+d=json.load(sys.stdin)
+dom=os.environ["DOM"]
+best=None
+for z in d.get("result",[]):
+    n=z.get("name","")
+    if dom==n or dom.endswith("."+n):
+        if best is None or len(n)>len(best[0]): best=(n,z.get("id",""),z.get("account",{}).get("id",""))
+print((best[1]+" "+best[2]) if best else "")')"
+  [ -n "$zone_id" ] || die "domain $domain tidak ditemukan di akun Cloudflare pemilik token ini"
+  info "Zona Cloudflare untuk $domain terdeteksi; menyimpan pengaturan ke panel..."
+  local puser ppass jar api origin
+  puser="$(grep '^PANELHOME_ADMIN_USERNAME=' "$ENV_FILE" | cut -d= -f2-)"
+  ppass="$(grep '^PANELHOME_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2-)"
+  api="http://127.0.0.1:8091/api/v1"
+  origin="http://127.0.0.1:8091"
+  jar="$(mktemp)"
+  curl -fsS -c "$jar" -H 'Content-Type: application/json' -d "$(json_body username="$puser" password="$ppass")" "$api/auth/login" >/dev/null || die "tidak bisa masuk ke API panel lokal"
+  curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X PUT -d "$(json_body value="$INSTALL_CF_TOKEN")" "$api/settings/cf_api_token" >/dev/null || die "gagal menyimpan token Cloudflare di panel"
+  curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X PUT -d "$(json_body value="$zone_id")" "$api/settings/cf_zone_id" >/dev/null || die "gagal menyimpan zone id di panel"
+  curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X PUT -d "$(json_body value="$account_id")" "$api/settings/cf_account_id" >/dev/null || die "gagal menyimpan account id di panel"
+  local tunnels token=""
+  tunnels="$(curl -fsS -b "$jar" "$api/tunnel")" || die "gagal membaca daftar tunnel panel"
+  if printf '%s' "$tunnels" | grep -q '"cfTunnelId"'; then
+    info "Tunnel Cloudflare sudah terdaftar di panel; token connector hanya tampil sekali saat pembuatan."
+    token="${INSTALL_CF_TUNNEL_TOKEN:-}"
+    [ -n "$token" ] || die "isi INSTALL_CF_TUNNEL_TOKEN dengan token connector yang ada, atau hapus tunnel lewat panel lalu jalankan ulang installer"
+  else
+    token="$(curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X POST -d '{"name":"panelhome"}' "$api/tunnel" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')" || die "pembuatan tunnel gagal"
+    [ -n "$token" ] || die "pembuatan tunnel tidak mengembalikan token connector"
+  fi
+  if ! curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X POST -d "$(json_body hostname="$domain" target="http://localhost:8091")" "$api/tunnel/routes" >/dev/null 2>&1; then
+    curl -fsS -b "$jar" "$api/tunnel/routes" | grep -q "\"$domain\"" || die "gagal membuat route hostname $domain"
+    info "Route $domain sudah ada; dilanjutkan."
+  fi
+  local access_body
+  access_body="$(CFE="$INSTALL_CF_EMAIL" python3 -c 'import json,os; print(json.dumps({"enabled":True,"emails":[os.environ["CFE"]]}))')"
+  curl -fsS -b "$jar" -H 'Content-Type: application/json' -H "Origin: $origin" -X PUT -d "$access_body" "$api/security/access" >/dev/null || die "gagal mengaktifkan Cloudflare Access (cek izin token: Access Apps and Policies Edit)"
+  rm -f "$jar"
+  info "Mengunduh cloudflared..."
+  curl -fsSL -o /usr/local/bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH" || die "unduh cloudflared gagal"
+  chmod 755 /usr/local/bin/cloudflared
+  printf 'TUNNEL_TOKEN=%s\n' "$token" > "$INSTALL_DIR/connector.env"
+  chmod 600 "$INSTALL_DIR/connector.env"
+  cat > /etc/systemd/system/panelhome-connector.service <<'EOF'
+[Unit]
+Description=Cloudflare Tunnel connector untuk PanelHome
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/panelhome/connector.env
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now panelhome-connector >/dev/null 2>&1 || true
+  systemctl restart panelhome-connector
+  info "Menunggu $domain menjawab lewat tunnel..."
+  local code="000"
+  for _ in $(seq 1 18); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$domain" || echo 000)"
+    [ "$code" = "302" ] || [ "$code" = "200" ] && break
+    sleep 5
+  done
+  case "$code" in
+    302) CF_SELESAI=1; info "$domain aktif dan terlindungi gerbang email Cloudflare Access." ;;
+    200) CF_SELESAI=1; info "$domain aktif lewat tunnel (gerbang Access mungkin masih menyebar; coba buka dari tab samaran)." ;;
+    *) info "Peringatan: $domain belum menjawab (kode $code). Cek: systemctl status panelhome-connector, dan DNS di Cloudflare." ;;
+  esac
+}
+
 case "$INSTALL_MODE" in
   cloudflare)
-    info ""
-    info "Langkah Cloudflare (otomatis penuh menyusul di installer berikutnya):"
-    info "  1) Buka panel, masuk menu Tunnel -> Pengaturan Cloudflare, isi API Token + Zone ID + Account ID."
-    info "  2) Menu Hostname publik: arahkan $INSTALL_DOMAIN ke http://localhost:8091 (tunnel + DNS dibuat panel)."
-    info "  3) Menu Cloudflare Access: aktifkan dan isi email admin untuk gerbang email."
+    cf_setup "$INSTALL_DOMAIN"
     ;;
   nginx)
     nginx_setup "$INSTALL_DOMAIN"
@@ -347,6 +440,9 @@ elif [ "$INSTALL_MODE" = "nginx" ] && [ "${NGINX_SSL:-0}" = "1" ]; then
   info "Alamat panel: https://$INSTALL_DOMAIN"
 elif [ "$INSTALL_MODE" = "nginx" ]; then
   info "Alamat panel: http://$INSTALL_DOMAIN (SSL belum aktif, lihat catatan di atas)"
+elif [ "$INSTALL_MODE" = "cloudflare" ] && [ "${CF_SELESAI:-0}" = "1" ]; then
+  info "Alamat panel: https://$INSTALL_DOMAIN"
+  info "Gerbang email Access aktif untuk: ${INSTALL_CF_EMAIL:-email admin yang diisi}"
 else
   info "Domain panel: https://$INSTALL_DOMAIN (sesudah langkah $INSTALL_MODE di atas selesai)"
   info "Selama belum selesai, panel bisa dibuka lokal di server: http://127.0.0.1:8091"
