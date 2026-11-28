@@ -256,6 +256,74 @@ done
 [ "$SEHAT" = "1" ] || die "panel tidak menjawab di 127.0.0.1:8091; cek: journalctl -u panelhome -n 50"
 systemctl is-active panelhome >/dev/null || die "service panelhome tidak aktif"
 
+nginx_setup() {
+  local domain="$1"
+  INSTALL_EMAIL="${INSTALL_EMAIL:-}"
+  ask INSTALL_EMAIL "Email untuk pemberitahuan sertifikat Let's Encrypt (boleh kosong): " ""
+  for PORT in 80 443; do
+    if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
+      if ! ss -ltnp "sport = :$PORT" 2>/dev/null | grep -q nginx; then
+        die "port $PORT sudah dipakai proses lain (bukan nginx); bebaskan dulu atau pilih mode cloudflare"
+      fi
+    fi
+  done
+  local resolved public
+  resolved="$(getent hosts "$domain" | awk '{print $1}' | head -1)"
+  public="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+  if [ -n "$resolved" ] && [ -n "$public" ] && [ "$resolved" != "$public" ]; then
+    info "Peringatan: DNS $domain mengarah ke $resolved, sedangkan IP publik server ini $public."
+    info "Sertifikat Let's Encrypt kemungkinan gagal sampai DNS diperbaiki."
+    if [ "${INSTALL_YES:-}" != "1" ]; then
+      LANJUT=""
+      ask LANJUT "Tetap lanjutkan? [y/N]: " "N"
+      case "$LANJUT" in y|Y) ;; *) die "dibatalkan; perbaiki DNS $domain ke $public lalu jalankan ulang installer" ;; esac
+    fi
+  fi
+  info "Memasang nginx + certbot..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq || die "apt-get update gagal; periksa repository paket server ini"
+  apt-get install -y -qq nginx certbot python3-certbot-nginx >/dev/null || die "pemasangan nginx/certbot gagal"
+  cat > /etc/nginx/sites-available/panelhome.conf <<EOF
+server {
+    listen 80;
+    server_name $domain;
+    client_max_body_size 200m;
+    location / {
+        proxy_pass http://127.0.0.1:8091;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+EOF
+  ln -sf /etc/nginx/sites-available/panelhome.conf /etc/nginx/sites-enabled/panelhome.conf
+  nginx -t >/dev/null 2>&1 || die "konfigurasi nginx tidak valid; periksa /etc/nginx/sites-available/panelhome.conf"
+  systemctl enable --now nginx >/dev/null 2>&1 || true
+  systemctl reload nginx || systemctl restart nginx
+  info "Meminta sertifikat SSL untuk $domain..."
+  local certargs=(--nginx -d "$domain" --non-interactive --agree-tos --redirect)
+  if [ -n "$INSTALL_EMAIL" ]; then
+    certargs+=(-m "$INSTALL_EMAIL")
+  else
+    certargs+=(--register-unsafely-without-email)
+  fi
+  if certbot "${certargs[@]}" >/dev/null 2>&1; then
+    systemctl reload nginx || true
+    NGINX_SSL=1
+    info "SSL aktif untuk $domain."
+  else
+    NGINX_SSL=0
+    info "Sertifikat belum terbit (biasanya DNS belum mengarah ke server ini atau port 80 tertutup)."
+    info "Panel tetap bisa dibuka lewat http://$domain; ulangi nanti: certbot --nginx -d $domain"
+  fi
+}
+
 case "$INSTALL_MODE" in
   cloudflare)
     info ""
@@ -265,9 +333,7 @@ case "$INSTALL_MODE" in
     info "  3) Menu Cloudflare Access: aktifkan dan isi email admin untuk gerbang email."
     ;;
   nginx)
-    info ""
-    info "Langkah nginx (otomatis penuh menyusul di installer berikutnya):"
-    info "  Pastikan DNS $INSTALL_DOMAIN mengarah ke IP server ini, lalu pasang nginx + certbot dan arahkan proxy ke 127.0.0.1:8091."
+    nginx_setup "$INSTALL_DOMAIN"
     ;;
 esac
 
@@ -277,6 +343,10 @@ info ""
 info "=== PanelHome v$VERSION terpasang ==="
 if [ "$INSTALL_MODE" = "none" ]; then
   info "Alamat panel (jaringan lokal): http://$IPLAN:8091"
+elif [ "$INSTALL_MODE" = "nginx" ] && [ "${NGINX_SSL:-0}" = "1" ]; then
+  info "Alamat panel: https://$INSTALL_DOMAIN"
+elif [ "$INSTALL_MODE" = "nginx" ]; then
+  info "Alamat panel: http://$INSTALL_DOMAIN (SSL belum aktif, lihat catatan di atas)"
 else
   info "Domain panel: https://$INSTALL_DOMAIN (sesudah langkah $INSTALL_MODE di atas selesai)"
   info "Selama belum selesai, panel bisa dibuka lokal di server: http://127.0.0.1:8091"
